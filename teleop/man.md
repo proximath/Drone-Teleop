@@ -16,4 +16,3 @@ sim_vehicle.py -v ArduCopter --console --map
 ./QGroundControl-x86_64.AppImage
 ```
 
-

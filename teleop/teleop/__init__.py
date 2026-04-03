@@ -1,9 +1,10 @@
 from typing import Callable
 from rclpy.node import Node
 from mavros_msgs.srv import CommandBool, CommandTOL, SetMode, WaypointClear
-from mavros_msgs.msg import State, Waypoint
+from mavros_msgs.msg import State, Waypoint, AttitudeTarget
 import rclpy
 import curses
+import math
 from rclpy.task import Future
 from datetime import datetime
 from geometry_msgs.msg import PoseStamped, Twist
@@ -20,17 +21,23 @@ sensor_qos = QoSProfile(
 
 curses.set_escdelay(10)
 
-MAX_DISPLAY_LOG = 10
+MAX_DISPLAY_LOG = 21
 TAKEOFF_HEIGHT = 5.0
 SQUARE_SIDE = 20.0
 DEG_PER_METER = 8.99e-6
 
 logs: list[tuple[str, str]] = []
 
-def emit_log(msg, severity):
+def emit_log(msg, severity = 'INFO'):
     global logs
     logs.append([f'{severity:<7} | {datetime.now()} | {msg}', severity])
     logs = logs[-MAX_DISPLAY_LOG:]
+
+def quaternion_to_euler(w, x, y, z):
+    roll = math.atan2(2 * (w * x + y * z), 1 - 2 * (x**2 + y**2))
+    pitch = math.asin(2 * (w * y - z * x))
+    yaw = math.atan2(2 * (w * z + x * y), 1 - 2 * (y**2 + z**2))
+    return roll, pitch, yaw
 
 class Teleop(Node):
     def __init__(self):
@@ -50,12 +57,16 @@ class Teleop(Node):
         self.lat = 0.0
         self.long = 0.0
         self.alt = 0.0
+        self.roll = 0.0
+        self.pitch = 0.0
+        self.yaw = 0.0
         self.state_subscriber = self.create_subscription(State, '/mavros/state', self.state_callback, 20)
         self.set_mode_client = self.create_client(SetMode, '/mavros/set_mode')
         self.arming_client = self.create_client(CommandBool, '/mavros/cmd/arming')
         self.takeoff_client = self.create_client(CommandTOL, '/mavros/cmd/takeoff')
         self.land_client = self.create_client(CommandTOL, '/mavros/cmd/land')
         self.velocity_publisher = self.create_publisher(Twist, '/mavros/setpoint_velocity/cmd_vel_unstamped', 20)
+        self.attitude_publisher = self.create_publisher(AttitudeTarget, '/mavros/setpoint_raw/attitude', 20)
         self.local_position_subscriber = self.create_subscription(PoseStamped, '/mavros/local_position/pose', self.local_position_callback, sensor_qos)
         self.global_position_subscriber = self.create_subscription(NavSatFix, '/mavros/global_position/global', self.global_position_callback, sensor_qos)
         self.mission_push_client = self.create_client(WaypointPush, '/mavros/mission/push')
@@ -85,7 +96,7 @@ class Teleop(Node):
             wp.frame = 3 # Local NED
             wp.autocontinue = True
             wp.command = 16 # NAV_WAYPOINT
-            wp.param1 = 2.0 # Hold duration
+            wp.param1 = 1.0 # Hold duration
             wp.param2 = 2.0 # Acceptance radius
             wp.param3 = 0.0
             wp.x_lat = self.lat + coord[0] * DEG_PER_METER
@@ -121,12 +132,22 @@ class Teleop(Node):
         self.x = msg.pose.position.x
         self.y = msg.pose.position.y
         self.z = msg.pose.position.z
+        self.roll, self.pitch, self.yaw =  quaternion_to_euler(msg.pose.orientation.w, msg.pose.orientation.x, msg.pose.orientation.y, msg.pose.orientation.z)
 
     def state_callback(self, msg: State):
         self.mode = msg.mode
         self.fcu_connected = msg.connected
         self.guided_status = msg.guided
         self.armed_status = msg.armed
+
+    def change_attitude(self, roll_rate: float, pitch_rate: float, yaw_rate: float, thrust: float):
+        msg = AttitudeTarget()
+        msg.type_mask = AttitudeTarget.IGNORE_ATTITUDE
+        msg.body_rate.x = roll_rate
+        msg.body_rate.y = pitch_rate
+        msg.body_rate.z = yaw_rate
+        msg.thrust = thrust
+        self.attitude_publisher.publish(msg)
 
     def _on_guided_response_arrived(self, future: Future, next: Callable | None):
         result: SetMode.Response | None = future.result()
@@ -253,12 +274,13 @@ class Teleop(Node):
             None,
         ))
     
-    def set_velocity(self, x: float, y: float, z: float):
+    def set_velocity(self, x: float, y: float, z: float, _roll: float, _pitch: float, yaw: float):
         if self.z > 2 and not self.taking_off and self.mode == 'GUIDED':
             msg = Twist()
             msg.linear.x = x
             msg.linear.y = y
             msg.linear.z = z
+            msg.angular.z = yaw
             self.velocity_publisher.publish(msg)
 
     def _on_disarm_response_arrived(self, future: Future, next: Callable | None):
@@ -319,6 +341,89 @@ class Teleop(Node):
         emit_log("Mode set to AUTO", 'INFO')
 
 
+ansi_bg_white = '\033[47m'
+ansi_bg_blue = '\u001b[44m'
+ansi_bg_red = '\u001b[30m'
+ansi_bg_reset = '\u001b[0m'
+ansi_bg_gray = '\u001b[0;100m'
+ansi_black = '\u001b[30m'
+ansi_blue = '\u001b[34m'
+ansi_white = '\u001b[0;37m'
+ansi_gray = '\u001b[0;90m'
+powerline = ''
+
+
+
+def tui(window: curses.window, key_chr: str, node: Teleop, term_colors: dict[str, int], key_mode: str):
+    window.addstr(f'''
+
+
+
+
+                                       ██████╗ ██████╗  ██████╗ ███╗   ██╗███████╗    ████████╗███████╗██╗     ███████╗ ██████╗ ██████╗
+                                       ██╔══██╗██╔══██╗██╔═══██╗████╗  ██║██╔════╝    ╚══██╔══╝██╔════╝██║     ██╔════╝██╔═══██╗██╔══██╗
+                                       ██║  ██║██████╔╝██║   ██║██╔██╗ ██║█████╗         ██║   █████╗  ██║     █████╗  ██║   ██║██████╔╝
+                                       ██║  ██║██╔══██╗██║   ██║██║╚██╗██║██╔══╝         ██║   ██╔══╝  ██║     ██╔══╝  ██║   ██║██╔═══╝
+                                       ██████╔╝██║  ██║╚██████╔╝██║ ╚████║███████╗       ██║   ███████╗███████╗███████╗╚██████╔╝██║
+                                       ╚═════╝ ╚═╝  ╚═╝ ╚═════╝ ╚═╝  ╚═══╝╚══════╝       ╚═╝   ╚══════╝╚══════╝╚══════╝ ╚═════╝ ╚═╝
+
+
+
+
+     
+┌──────────────────────────   COMMANDS   ─────────────────────────────┬───────────────────────────────────────────  LOG  ─────────────────────────────────────────────┐
+│                                                                     │                                                                                               │
+│    [W] Gerak Maju                        [T] Arm & Takeoff          │                                                                                               │
+│    [A] Gerak Kiri                        [G] Mode Guided            │                                                                                               │
+│    [S] Gerak Mundur                      [M] Mission Square         │                                                                                               │
+│    [D] Gerak Kanan                       [L] Land                   │                                                                                               │
+│    [Q] Yaw Kiri                          [X] Disarm                 │                                                                                               │
+│    [E] Yaw Kanan                         [B] HOLD Key Mode          │                                                                                               │
+│    [H] Naik                                                         │                                                                                               │
+│    [J] Turun                                                        │                                                                                               │
+│                                                                     │                                                                                               │
+├───────────────────────────   STATUS   ──────────────────────────────┤                                                                                               │
+│                                                                     │                                                                                               │
+│    X         ??????????                  Mode         ??????        │                                                                                               │
+│    Y         ??????????                  Armed        ??????        │                                                                                               │
+│    Z         ??????????                  Guided       ??????        │                                                                                               │
+│    Roll      ??????????                  Connected    ??????        │                                                                                               │
+│    Pitch     ??????????                  Key          ??????        │                                                                                               │
+│    Yaw       ??????????                                             │                                                                                               │
+│    Lat       ??????????                                             │                                                                                               │
+│    Long      ??????????                                             │                                                                                               │
+│    Alt       ??????????                                             │                                                                                               │
+│                                                                     │                                                                                               │
+├─────────────────────────────────────────────────────────────────────┤                                                                                               │
+│ Command  {key_chr:<20}                                       │                                                                                               │
+└─────────────────────────────────────────────────────────────────────┴───────────────────────────────────────────────────────────────────────────────────────────────┘
+'''
+)
+    window.addstr(40, 1, ' Command ', term_colors['black_on_white'])
+    window.addnstr(29, 15, f'{node.x:.10f}', 10)
+    window.addnstr(30, 15, f'{node.y:.10f}', 10)
+    window.addnstr(31, 15, f'{node.z:.10f}', 10)
+    window.addnstr(32, 15, f'{node.roll:.10f}', 10)
+    window.addnstr(33, 15, f'{node.pitch:.10f}', 10)
+    window.addnstr(34, 15, f'{node.yaw:.10f}', 10)
+    window.addnstr(35, 15, f'{node.lat:.10f}', 10)
+    window.addnstr(36, 15, f'{node.long:.10f}', 10)
+    window.addnstr(37, 15, f'{node.alt:.10f}', 10)
+    window.addnstr(29, 56, f'{node.mode.ljust(9)}', 10)
+    window.addnstr(30, 56, f'{str(node.armed_status).ljust(9)}', 10, term_colors['success'] if node.armed_status else term_colors['error'])
+    window.addnstr(31, 56, f'{str(node.guided_status).ljust(9)}', 10, term_colors['success'] if node.guided_status else term_colors['error'])
+    window.addnstr(32, 56, f'{str(node.fcu_connected).ljust(9)}', 10, term_colors['success'] if node.fcu_connected else term_colors['error'])
+    window.addnstr(33, 56, f'{key_mode.ljust(9)}', 10)
+    window.addstr(23, 47, f'{"HOLD" if key_mode == "TAP" else "TAP"} Key Mode ', 10)
+
+    for i, [log, severity] in enumerate(reversed(logs)):
+        if severity == 'ERROR':
+            window.addstr(17 + i, 72, log, term_colors['error'])
+        elif severity == 'WARNING':
+            window.addstr(17 + i, 72, log, term_colors['warning'])
+        else:
+            window.addstr(17 + i, 72, log)
+
 def teleop_main(window: curses.window, node: Teleop):
     curses.noecho()
     curses.cbreak()
@@ -328,10 +433,21 @@ def teleop_main(window: curses.window, node: Teleop):
     curses.start_color()
     curses.init_pair(1, curses.COLOR_RED, curses.COLOR_BLACK)
     curses.init_pair(2, curses.COLOR_YELLOW, curses.COLOR_BLACK)
+    curses.init_pair(3, curses.COLOR_BLACK, curses.COLOR_WHITE)
+    curses.init_pair(4, curses.COLOR_GREEN, curses.COLOR_BLACK)
 
-    error_color = curses.color_pair(1)
-    warn_color = curses.color_pair(2)
+    term_colors = {
+        "error": curses.color_pair(1),
+        "warning": curses.color_pair(2),
+        "black_on_white": curses.color_pair(3),
+        "success": curses.color_pair(4),
+    }
 
+    global key_mode
+    key_mode = 'HOLD'
+
+    global target_vel
+    target_vel = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     try:
         while True:
             rclpy.spin_once(node, timeout_sec=0.15)
@@ -342,14 +458,24 @@ def teleop_main(window: curses.window, node: Teleop):
                     break
                 key = k
 
+            if key_mode == 'HOLD':
+                target_vel = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
             if key == ord('w'):
-                node.set_velocity(1.0, 0.0, 0.0)
+                target_vel[0] += 1.0
             elif key == ord('a'):
-                node.set_velocity(0.0, -1.0, 0.0)
+                target_vel[1] -= 1.0
             elif key == ord('s'):
-                node.set_velocity(-1.0, 0.0, 0.0)
+                target_vel[0] -= 1.0
             elif key == ord('d'):
-                node.set_velocity(0.0, 1.0, 0.0)
+                target_vel[1] += 1.0
+            elif key == ord('e'):
+                target_vel[5] += 1.0
+            elif key == ord('q'):
+                target_vel[5] -= 1.0
+            elif key == ord('j'):
+                target_vel[2] -= 1.0
+            elif key == ord('k'):
+                target_vel[2] += 1.0
             elif key == ord('m'):
                 node.mission_square()
             elif key == ord('x'):
@@ -360,10 +486,13 @@ def teleop_main(window: curses.window, node: Teleop):
                 node.arm_and_takeoff()
             elif key == ord('g'):
                 node.set_guided(None)
+            elif key == ord('b'):
+                key_mode = 'HOLD' if key_mode == 'TAP' else 'TAP'
             elif key == 27: # Escape Key
                 break # Panic exit
-            elif node.mode == 'GUIDED' and key == -1:
-                node.set_velocity(0.0, 0.0, 0.0)
+
+            if node.mode == 'GUIDED':
+                node.set_velocity(target_vel[0], target_vel[1], target_vel[2], target_vel[3], target_vel[4], target_vel[5], )
 
             key_chr = '?'
             if key == ord(' '):
@@ -375,17 +504,7 @@ def teleop_main(window: curses.window, node: Teleop):
 
             window.erase()
 
-            window.addstr(2, 4, f'Last Key: {key_chr}')
-            window.addstr(3, 4, f'Press `esc` to quit')
-
-            for i, [log, severity] in enumerate(reversed(logs)):
-                if severity == 'ERROR':
-                    window.addstr(4 + i, 4, log, error_color)
-                elif severity == 'WARNING':
-                    window.addstr(4 + i, 4, log, warn_color)
-                else:
-                    window.addstr(4 + i, 4, log)
-
+            tui(window, key_chr, node, term_colors, key_mode)
             window.refresh()
 
     finally:
