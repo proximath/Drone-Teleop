@@ -1,3 +1,4 @@
+import time
 from typing import Callable
 from rclpy.node import Node
 from mavros_msgs.srv import CommandBool, CommandTOL, SetMode, WaypointClear
@@ -7,8 +8,9 @@ import curses
 import math
 from rclpy.task import Future
 from datetime import datetime
-from geometry_msgs.msg import PoseStamped, Twist
+from geometry_msgs.msg import Pose, PoseStamped, Twist
 from mavros_msgs.srv import WaypointPush
+from rclpy.time import Time
 from sensor_msgs.msg import NavSatFix
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
 
@@ -22,9 +24,8 @@ sensor_qos = QoSProfile(
 curses.set_escdelay(10)
 
 MAX_DISPLAY_LOG = 21
-TAKEOFF_HEIGHT = 5.0
-SQUARE_SIDE = 20.0
-DEG_PER_METER = 8.99e-6
+TAKEOFF_HEIGHT = 1.5
+SQUARE_SIDE = 10.0
 
 logs: list[tuple[str, str]] = []
 
@@ -38,6 +39,9 @@ def quaternion_to_euler(w, x, y, z):
     pitch = math.asin(2 * (w * y - z * x))
     yaw = math.atan2(2 * (w * z + x * y), 1 - 2 * (y**2 + z**2))
     return roll, pitch, yaw
+
+def euclidean_dist(ax, ay, az, bx, by, bz):
+    return math.sqrt((ax - bx) ** 2 + (ay - by) ** 2 + (az - bz) ** 2)
 
 class Teleop(Node):
     def __init__(self):
@@ -69,60 +73,39 @@ class Teleop(Node):
         self.attitude_publisher = self.create_publisher(AttitudeTarget, '/mavros/setpoint_raw/attitude', 20)
         self.local_position_subscriber = self.create_subscription(PoseStamped, '/mavros/local_position/pose', self.local_position_callback, sensor_qos)
         self.global_position_subscriber = self.create_subscription(NavSatFix, '/mavros/global_position/global', self.global_position_callback, sensor_qos)
-        self.mission_push_client = self.create_client(WaypointPush, '/mavros/mission/push')
-        self.mission_clear_client = self.create_client(WaypointClear, '/mavros/mission/clear')
-        self.mission_delay = self.create_timer(1.0, None)
+        self.wps = []
+        self.wp_ind = 0
+        self.local_position_publisher = self.create_publisher(PoseStamped, '/mavros/setpoint_position/local', 10)
+        self.local_position_publish_timer = self.create_timer(1/20, self.publish_wp)
+        self.mission_delay = self.create_timer(3.0, None)
         self.mission_delay.cancel()
+        self.on_mission = True
 
     def _init_mission(self, next: Callable):
-        req = WaypointClear.Request()
-        clear_future = self.mission_clear_client.call_async(req)
-        clear_future.add_done_callback(lambda f: self._push_mission(f, next))
-    
-    def _push_mission(self, clear_future: Future, next: Callable):
-        result: WaypointClear.Response | None = clear_future.result()
-        if not result:
-            emit_log("Service '/mavros/mission/clear' unavailable", 'ERROR')
-            return
-        elif not result.success:
-            emit_log("Failed to clear waypoints", 'ERROR')
-            return
-        req = WaypointPush.Request()
-        req.start_index = 0
-        square_coords = [ (0.0, 0.0), (SQUARE_SIDE, 0.0), (SQUARE_SIDE, SQUARE_SIDE), (0.0, SQUARE_SIDE), (0.0, 0.0) ]
-        wps: list[Waypoint] = []
-        for coord in square_coords:
-            wp = Waypoint()
-            wp.frame = 3 # Local NED
-            wp.autocontinue = True
-            wp.command = 16 # NAV_WAYPOINT
-            wp.param1 = 1.0 # Hold duration
-            wp.param2 = 2.0 # Acceptance radius
-            wp.param3 = 0.0
-            wp.x_lat = self.lat + coord[0] * DEG_PER_METER
-            wp.y_long = self.long + coord[1] * DEG_PER_METER
-            wp.z_alt = TAKEOFF_HEIGHT
-            wp.is_current = False
-            emit_log(f'{self.lat} {self.long}', 'INFO')
-            emit_log(f'Pushing WP {wp.x_lat} {wp.y_long}', 'INFO')
-            wps.append(wp)
-        wps[0].is_current = True
+        self.wps = [
+            [self.x + SQUARE_SIDE, self.y, self.z,],
+            [self.x + SQUARE_SIDE, self.y + SQUARE_SIDE, self.z,],
+            [self.x, self.y + SQUARE_SIDE, self.z,],
+            [self.x, self.y, self.z,],
+        ]
+        for i in range(len(self.wps)):
+            self.wps[i] = [
+                self.wps[i][0] * math.cos(self.yaw) + self.wps[i][1] * math.sin(self.yaw), 
+                self.wps[i][0] * -math.sin(self.yaw) + self.wps[i][1] * math.cos(self.yaw), 
+                self.wps[i][2],
+            ]
+        self.wp_ind = 0
+        self.on_mission = True
 
-        req.waypoints = wps
-        push_future = self.mission_push_client.call_async(req)
-        push_future.add_done_callback(self._init_mission_callback)
-        self.mission_delay = self.create_timer(1.0, next)
-
-    def _init_mission_callback(self, push_future: Future):
-        result: WaypointPush.Response | None = push_future.result()
-        if not result:
-            emit_log("Service '/mavros/mission/push' unavailable", 'ERROR')
-            return
-        elif not result.success:
-            emit_log("Failed to push waypoints", 'ERROR')
-            return
-        emit_log("Mission ready", 'INFO')
-
+    def publish_wp(self):
+        if self.wp_ind < len(self.wps) != 0:
+            wpx, wpy, wpz = self.wps[self.wp_ind]
+            target = PoseStamped()
+            target.pose.position.x = wpx
+            target.pose.position.y = wpy
+            target.pose.position.z = wpz
+            self.local_position_publisher.publish(target)
+ 
     def global_position_callback(self, msg: NavSatFix):
         self.lat = msg.latitude
         self.long = msg.longitude
@@ -133,6 +116,11 @@ class Teleop(Node):
         self.y = msg.pose.position.y
         self.z = msg.pose.position.z
         self.roll, self.pitch, self.yaw =  quaternion_to_euler(msg.pose.orientation.w, msg.pose.orientation.x, msg.pose.orientation.y, msg.pose.orientation.z)
+        if self.wp_ind < len(self.wps):
+            if euclidean_dist(self.wps[self.wp_ind][0], self.wps[self.wp_ind][1], self.wps[self.wp_ind][2], self.x, self.y, self.z) < 1:
+                self.wp_ind += 1
+        if self.wp_ind >= len(self.wps):
+            self.on_mission = False
 
     def state_callback(self, msg: State):
         self.mode = msg.mode
@@ -175,6 +163,7 @@ class Teleop(Node):
         emit_log('Setting mode to GUIDED', 'INFO')
         req = SetMode.Request()
         req.custom_mode = 'GUIDED'
+        self.on_mission = False
         future = self.set_mode_client.call_async(req)
 
         future.add_done_callback(lambda f: self._on_guided_response_arrived(
@@ -491,7 +480,7 @@ def teleop_main(window: curses.window, node: Teleop):
             elif key == 27: # Escape Key
                 break # Panic exit
 
-            if node.mode == 'GUIDED':
+            if node.mode == 'GUIDED' and not node.on_mission:
                 node.set_velocity(target_vel[0], target_vel[1], target_vel[2], target_vel[3], target_vel[4], target_vel[5], )
 
             key_chr = '?'
